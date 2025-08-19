@@ -1,3 +1,11 @@
+# Simple database
+database.json
+
+# Claude Code file
+CLAUDE.md
+attendee_webhooks_documentation.md
+attendee_api_spec.yml
+
 # Logs
 logs
 *.log
