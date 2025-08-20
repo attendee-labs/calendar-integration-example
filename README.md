@@ -1,6 +1,6 @@
 # Attendee Calendar Integration Demo
 
-A simple Node.js web application demonstrating how to use Attendee's managed calendar integration feature.
+A simple Node.js web application demonstrating how to use Attendee's managed calendar integration feature. Watch this [demo](https://www.loom.com/share/ceabdbcf9feb446795e0287921b7ec22?sid=9c5851a2-ec12-4ed8-ba4f-2a2b2a7abe8b) to see the application in action. Read this [guide](https://docs.attendee.dev/guides/calendar-integration) to learn how to add the integration to your codebase.
 
 ## Setup
 
