@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Calendar Integration Failed</title>
+    <style>
+        body { font-family: Arial, sans-serif; max-width: 600px; margin: 50px auto; padding: 20px; text-align: center; }
+        .error { color: #dc3545; margin: 20px 0; }
+        .retry-btn { 
+            display: inline-block; 
+            margin: 20px 10px; 
+            padding: 10px 20px; 
+            background: #007bff; 
+            color: white; 
+            text-decoration: none; 
+            border-radius: 5px;
+        }
+    </style>
+</head>
+<body>
+    <h1>Calendar Integration Failed</h1>
+    <p>Unable to connect your {{PROVIDER_NAME}} Calendar to Attendee. This is required for the app to function.</p>
+    <div class="error"><strong>Error:</strong> {{ERROR_MESSAGE}}</div>
+    <a href="/" class="retry-btn">Try Again</a>
+</body>
+</html>

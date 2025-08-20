@@ -52,7 +52,7 @@ const MICROSOFT_CONFIG = {
   clientId: process.env.MICROSOFT_CLIENT_ID,
   clientSecret: process.env.MICROSOFT_CLIENT_SECRET,
   redirectUri: `http://localhost:${PORT}/auth/microsoft/callback`,
-  scopes: ['https://graph.microsoft.com/calendars.read', 'https://graph.microsoft.com/user.read'],
+  scopes: ['https://graph.microsoft.com/calendars.read', 'https://graph.microsoft.com/user.read', 'offline_access'],
   authUrl: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize',
   tokenUrl: 'https://login.microsoftonline.com/common/oauth2/v2.0/token',
   userInfoUrl: 'https://graph.microsoft.com/v1.0/me'
@@ -79,6 +79,8 @@ async function makeAttendeeRequest(endpoint, method = 'GET', data = null) {
   if (data) {
     config.data = data;
   }
+
+  console.log('Attendee API Request:', {method: config.method, url: config.url, data: config.data});
   
   try {
     const response = await axios(config);
@@ -159,6 +161,27 @@ async function syncCalendarEvents(attendeeCalendarId, updatedAfter = null) {
   return await makeAttendeeRequest(endpoint);
 }
 
+// Helper function to sort keys in an object
+function sortKeys(value) {
+  if (Array.isArray(value))           return value.map(sortKeys);
+  if (value && typeof value === "object" && !(value instanceof Date)) {
+    return Object.keys(value)
+      .sort()
+      .reduce((acc, k) => ({ ...acc, [k]: sortKeys(value[k]) }), {});
+  }
+  return value;
+}
+
+// Helper function to sign a payload with the webhook secret
+function signPayload(payload, secretB64) {
+  const canonical = JSON.stringify(sortKeys(payload));
+  const secretBuf = Buffer.from(secretB64, "base64");
+  return crypto
+    .createHmac("sha256", secretBuf)
+    .update(canonical, "utf8")
+    .digest("base64");
+}
+
 // Helper function to verify webhook signature
 function verifyWebhookSignature(payload, signature) {
   if (!ATTENDEE_CONFIG.webhookSecret) {
@@ -166,13 +189,86 @@ function verifyWebhookSignature(payload, signature) {
     return true;
   }
   
-  const payloadJson = JSON.stringify(payload, Object.keys(payload).sort());
-  const secretBuffer = Buffer.from(ATTENDEE_CONFIG.webhookSecret, 'base64');
-  const expectedSignature = crypto.createHmac('sha256', secretBuffer)
-    .update(payloadJson, 'utf8')
-    .digest('base64');
+  const payloadJson = sortKeys(payload);
+  const expectedSignature = signPayload(payloadJson, ATTENDEE_CONFIG.webhookSecret);
   
   return expectedSignature === signature;
+}
+
+// Helper function to complete OAuth login (shared by Google and Microsoft)
+async function completeOAuthLogin(req, res, userInfo, provider, accessToken, refreshToken) {
+  // Store user info in session
+  req.session.user = {
+    email: userInfo.email || userInfo.mail || userInfo.userPrincipalName,
+    provider: provider,
+    accessToken: accessToken,
+    refreshToken: refreshToken
+  };
+  
+  // Store in database
+  const db = readDatabase();
+  const existingUserIndex = db.users.findIndex(u => u.email === req.session.user.email);
+  
+  if (existingUserIndex >= 0) {
+    db.users[existingUserIndex] = req.session.user;
+  } else {
+    db.users.push(req.session.user);
+  }
+  
+  // Create calendar in Attendee API - REQUIRED for app functionality
+  try {
+    const attendeeCalendar = await createOrUpdateAttendeeCalendar(req.session.user);
+    console.log('Created Attendee calendar:', attendeeCalendar.id);
+    
+    // Store calendar info
+    const deduplicationKey = `${req.session.user.email}-${req.session.user.provider}`;
+    const existingCalendarIndex = db.calendars.findIndex(c => c.deduplication_key === deduplicationKey);
+    
+    const calendarData = {
+      attendee_id: attendeeCalendar.id,
+      user_email: req.session.user.email,
+      provider: req.session.user.provider,
+      deduplication_key: deduplicationKey,
+      state: 'connected',
+      connection_failure_data: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    };
+    
+    if (existingCalendarIndex >= 0) {
+      db.calendars[existingCalendarIndex] = calendarData;
+    } else {
+      db.calendars.push(calendarData);
+    }
+    
+    // Initialize sync state
+    if (!db.calendar_sync_state) {
+      db.calendar_sync_state = {};
+    }
+    if (!db.calendar_sync_state[attendeeCalendar.id]) {
+      db.calendar_sync_state[attendeeCalendar.id] = {
+        updated_after_for_next_sync: null,
+        last_sync_at: null
+      };
+    }
+    
+    writeDatabase(db);
+    res.redirect('/dashboard');
+    
+  } catch (error) {
+    console.error('Failed to create Attendee calendar:', error.message);
+    // Calendar creation is required - fail the login
+    const providerName = provider === 'google' ? 'Google' : 'Microsoft';
+    
+    // Read error template and replace placeholders
+    const templatePath = path.join(__dirname, 'views', 'error.html');
+    let template = fs.readFileSync(templatePath, 'utf8');
+    
+    template = template.replace('{{PROVIDER_NAME}}', providerName);
+    template = template.replace('{{ERROR_MESSAGE}}', error.response?.data?.detail || error.message);
+    
+    return res.status(500).send(template);
+  }
 }
 
 // Routes
@@ -182,44 +278,10 @@ app.get('/', (req, res) => {
     return;
   }
   
-  res.send(`
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>Attendee Calendar Integration Demo</title>
-        <style>
-            body { font-family: Arial, sans-serif; max-width: 600px; margin: 50px auto; padding: 20px; }
-            .login-container { text-align: center; }
-            .login-button { 
-                display: inline-block; 
-                margin: 10px; 
-                padding: 15px 30px; 
-                background: #4285f4; 
-                color: white; 
-                text-decoration: none; 
-                border-radius: 5px; 
-                font-size: 16px;
-            }
-            .login-button.microsoft { background: #0078d4; }
-            .login-button:hover { opacity: 0.9; }
-        </style>
-    </head>
-    <body>
-        <div class="login-container">
-            <h1>Attendee Calendar Integration Demo</h1>
-            <p>Sign in with your calendar provider to get started.</p>
-            
-            <a href="/auth/google" class="login-button">
-                Sign in with Google Calendar
-            </a>
-            
-            <a href="/auth/microsoft" class="login-button microsoft">
-                Sign in with Microsoft Calendar
-            </a>
-        </div>
-    </body>
-    </html>
-  `);
+  // Read and send login template
+  const templatePath = path.join(__dirname, 'views', 'login.html');
+  const template = fs.readFileSync(templatePath, 'utf8');
+  res.send(template);
 });
 
 // Google OAuth flow
@@ -284,64 +346,8 @@ app.get('/auth/google/callback', async (req, res) => {
     
     const userInfo = userResponse.data;
     
-    // Store user info in session
-    req.session.user = {
-      email: userInfo.email,
-      provider: 'google',
-      accessToken: access_token,
-      refreshToken: refresh_token
-    };
-    
-    // Store in database
-    const db = readDatabase();
-    const existingUserIndex = db.users.findIndex(u => u.email === userInfo.email);
-    
-    if (existingUserIndex >= 0) {
-      db.users[existingUserIndex] = req.session.user;
-    } else {
-      db.users.push(req.session.user);
-    }
-    
-    // Create calendar in Attendee API
-    try {
-      const attendeeCalendar = await createOrUpdateAttendeeCalendar(req.session.user);
-      console.log('Created Attendee calendar:', attendeeCalendar.id);
-      
-      // Store calendar info
-      const deduplicationKey = `${req.session.user.email}-${req.session.user.provider}`;
-      const existingCalendarIndex = db.calendars.findIndex(c => c.deduplication_key === deduplicationKey);
-      
-      const calendarData = {
-        attendee_id: attendeeCalendar.id,
-        user_email: req.session.user.email,
-        provider: req.session.user.provider,
-        deduplication_key: deduplicationKey,
-        created_at: new Date().toISOString()
-      };
-      
-      if (existingCalendarIndex >= 0) {
-        db.calendars[existingCalendarIndex] = calendarData;
-      } else {
-        db.calendars.push(calendarData);
-      }
-      
-      // Initialize sync state
-      if (!db.calendar_sync_state) {
-        db.calendar_sync_state = {};
-      }
-      db.calendar_sync_state[attendeeCalendar.id] = {
-        updated_after_for_next_sync: null,
-        last_sync_at: null
-      };
-      
-    } catch (error) {
-      console.error('Failed to create Attendee calendar:', error.message);
-      // Continue without blocking user login
-    }
-    
-    writeDatabase(db);
-    
-    res.redirect('/dashboard');
+    // Complete OAuth login using shared function
+    await completeOAuthLogin(req, res, userInfo, 'google', access_token, refresh_token);
     
   } catch (error) {
     console.error('Google OAuth error:', error.response?.data || error.message);
@@ -378,64 +384,8 @@ app.get('/auth/microsoft/callback', async (req, res) => {
     
     const userInfo = userResponse.data;
     
-    // Store user info in session
-    req.session.user = {
-      email: userInfo.mail || userInfo.userPrincipalName,
-      provider: 'microsoft',
-      accessToken: access_token,
-      refreshToken: refresh_token
-    };
-    
-    // Store in database
-    const db = readDatabase();
-    const existingUserIndex = db.users.findIndex(u => u.email === req.session.user.email);
-    
-    if (existingUserIndex >= 0) {
-      db.users[existingUserIndex] = req.session.user;
-    } else {
-      db.users.push(req.session.user);
-    }
-    
-    // Create calendar in Attendee API
-    try {
-      const attendeeCalendar = await createOrUpdateAttendeeCalendar(req.session.user);
-      console.log('Created Attendee calendar:', attendeeCalendar.id);
-      
-      // Store calendar info
-      const deduplicationKey = `${req.session.user.email}-${req.session.user.provider}`;
-      const existingCalendarIndex = db.calendars.findIndex(c => c.deduplication_key === deduplicationKey);
-      
-      const calendarData = {
-        attendee_id: attendeeCalendar.id,
-        user_email: req.session.user.email,
-        provider: req.session.user.provider,
-        deduplication_key: deduplicationKey,
-        created_at: new Date().toISOString()
-      };
-      
-      if (existingCalendarIndex >= 0) {
-        db.calendars[existingCalendarIndex] = calendarData;
-      } else {
-        db.calendars.push(calendarData);
-      }
-      
-      // Initialize sync state
-      if (!db.calendar_sync_state) {
-        db.calendar_sync_state = {};
-      }
-      db.calendar_sync_state[attendeeCalendar.id] = {
-        updated_after_for_next_sync: null,
-        last_sync_at: null
-      };
-      
-    } catch (error) {
-      console.error('Failed to create Attendee calendar:', error.message);
-      // Continue without blocking user login
-    }
-    
-    writeDatabase(db);
-    
-    res.redirect('/dashboard');
+    // Complete OAuth login using shared function
+    await completeOAuthLogin(req, res, userInfo, 'microsoft', access_token, refresh_token);
     
   } catch (error) {
     console.error('Microsoft OAuth error:', error.response?.data || error.message);
@@ -450,205 +400,26 @@ app.get('/dashboard', (req, res) => {
     return;
   }
   
-  res.send(`
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>Dashboard - Attendee Calendar Integration</title>
-        <style>
-            body { font-family: Arial, sans-serif; max-width: 1000px; margin: 20px auto; padding: 20px; }
-            .header { border-bottom: 1px solid #ccc; padding-bottom: 20px; margin-bottom: 20px; }
-            .user-info { background: #f5f5f5; padding: 15px; border-radius: 5px; margin-bottom: 20px; }
-            .logout-btn { 
-                background: #dc3545; 
-                color: white; 
-                padding: 8px 16px; 
-                text-decoration: none; 
-                border-radius: 3px; 
-                float: right;
-            }
-            .events-section { margin-top: 20px; }
-            .event-card { 
-                border: 1px solid #ddd; 
-                border-radius: 8px; 
-                padding: 15px; 
-                margin-bottom: 15px; 
-                background: white;
-            }
-            .event-header { 
-                display: flex; 
-                justify-content: space-between; 
-                align-items: center; 
-                margin-bottom: 10px;
-            }
-            .event-title { font-weight: bold; font-size: 16px; color: #333; }
-            .event-time { color: #666; font-size: 14px; margin-bottom: 10px; }
-            .event-details { color: #555; font-size: 14px; margin-bottom: 10px; }
-            .bot-toggle { 
-                background: #28a745; 
-                color: white; 
-                border: none; 
-                padding: 8px 16px; 
-                border-radius: 4px; 
-                cursor: pointer;
-                font-size: 14px;
-            }
-            .bot-toggle.disabled { background: #6c757d; }
-            .bot-toggle.remove { background: #dc3545; }
-            .loading { opacity: 0.6; pointer-events: none; }
-            .no-events { text-align: center; color: #666; padding: 40px; }
-            .meeting-url { 
-                color: #007bff; 
-                text-decoration: none; 
-                font-size: 12px;
-            }
-            .attendees { 
-                font-size: 12px; 
-                color: #666; 
-                margin-top: 5px;
-            }
-        </style>
-    </head>
-    <body>
-        <div class="header">
-            <h1>Calendar Integration Dashboard</h1>
-            <a href="/logout" class="logout-btn">Logout</a>
-            <div style="clear: both;"></div>
-        </div>
-        
-        <div class="user-info">
-            <h3>Signed in successfully!</h3>
-            <p><strong>Email:</strong> ${req.session.user.email}</p>
-            <p><strong>Provider:</strong> ${req.session.user.provider}</p>
-        </div>
-        
-        <div class="events-section">
-            <h2>Your Calendar Events</h2>
-            <div id="events-container">
-                <p>Loading events...</p>
-            </div>
-        </div>
-
-        <script>
-            async function loadEvents() {
-                try {
-                    const response = await fetch('/api/events');
-                    const data = await response.json();
-                    
-                    if (data.events.length === 0) {
-                        document.getElementById('events-container').innerHTML = 
-                            '<div class="no-events">No calendar events with meeting URLs found. Only events with meeting links (Zoom, Teams, Meet, etc.) will appear here.</div>';
-                        return;
-                    }
-                    
-                    const eventsHtml = data.events.map(event => {
-                        const startDate = new Date(event.start_time);
-                        const endDate = new Date(event.end_time);
-                        const isUpcoming = startDate > new Date();
-                        
-                        const timeFormat = {
-                            weekday: 'short',
-                            year: 'numeric',
-                            month: 'short', 
-                            day: 'numeric',
-                            hour: '2-digit',
-                            minute: '2-digit'
-                        };
-                        
-                        const attendeesList = event.attendees && event.attendees.length > 0 
-                            ? event.attendees.map(a => a.name || a.email).join(', ')
-                            : 'No attendees listed';
-                            
-                        return \`
-                            <div class="event-card">
-                                <div class="event-header">
-                                    <div class="event-title">\${event.name || 'Meeting'}</div>
-                                    <button 
-                                        class="bot-toggle \${event.bot_id ? 'remove' : ''} \${!isUpcoming ? 'disabled' : ''}"
-                                        onclick="toggleBot('\${event.attendee_id}', \${!!event.bot_id})"
-                                        \${!isUpcoming ? 'disabled' : ''}
-                                    >
-                                        \${event.bot_id ? 'Remove Bot' : 'Add Bot'}
-                                    </button>
-                                </div>
-                                <div class="event-time">
-                                    \${startDate.toLocaleDateString('en-US', timeFormat)} - 
-                                    \${endDate.toLocaleTimeString('en-US', {hour: '2-digit', minute: '2-digit'})}
-                                </div>
-                                \${event.meeting_url ? \`
-                                    <div class="event-details">
-                                        <a href="\${event.meeting_url}" target="_blank" class="meeting-url">Join Meeting</a>
-                                    </div>
-                                \` : ''}
-                                <div class="attendees">Attendees: \${attendeesList}</div>
-                                \${!isUpcoming ? '<div style="color: #999; font-size: 12px; margin-top: 5px;">Past event</div>' : ''}
-                            </div>
-                        \`;
-                    }).join('');
-                    
-                    document.getElementById('events-container').innerHTML = eventsHtml;
-                    
-                } catch (error) {
-                    console.error('Failed to load events:', error);
-                    document.getElementById('events-container').innerHTML = 
-                        '<p style="color: red;">Failed to load events. Please refresh the page.</p>';
-                }
-            }
-            
-            async function toggleBot(eventId, hasBot) {
-                const button = event.target;
-                button.classList.add('loading');
-                button.disabled = true;
-                
-                try {
-                    const endpoint = hasBot ? 
-                        \`/api/events/\${eventId}/remove-bot\` : 
-                        \`/api/events/\${eventId}/add-bot\`;
-                    
-                    const response = await fetch(endpoint, { 
-                        method: 'POST',
-                        headers: {
-                            'Content-Type': 'application/json'
-                        }
-                    });
-                    
-                    if (response.ok) {
-                        // Reload events to show updated state
-                        loadEvents();
-                    } else {
-                        const error = await response.json();
-                        alert('Error: ' + (error.error || 'Failed to update bot'));
-                        button.classList.remove('loading');
-                        button.disabled = false;
-                    }
-                } catch (error) {
-                    console.error('Failed to toggle bot:', error);
-                    alert('Failed to update bot. Please try again.');
-                    button.classList.remove('loading');
-                    button.disabled = false;
-                }
-            }
-            
-            // Load events when page loads
-            loadEvents();
-            
-            // Refresh events every 30 seconds
-            setInterval(loadEvents, 30000);
-        </script>
-    </body>
-    </html>
-  `);
+  // Read template file and replace placeholders
+  const templatePath = path.join(__dirname, 'views', 'dashboard.html');
+  let template = fs.readFileSync(templatePath, 'utf8');
+  
+  // Replace template variables
+  template = template.replace('{{USER_EMAIL}}', req.session.user.email);
+  template = template.replace('{{USER_PROVIDER}}', req.session.user.provider);
+  
+  res.send(template);
 });
 
 // Webhook endpoint for Attendee callbacks
 app.post('/webhook/attendee', async (req, res) => {
   try {
     const payload = req.body;
-    const signature = req.headers['X-Webhook-Signature'];
+    const signature = req.headers['x-webhook-signature'];
     
     // Verify webhook signature
     if (!verifyWebhookSignature(payload, signature)) {
-      console.error('Invalid webhook signature');
+      console.error('Invalid webhook signature payload', payload);
       return res.status(400).send('Invalid signature');
     }
     
@@ -661,10 +432,7 @@ app.post('/webhook/attendee', async (req, res) => {
     
     // Handle calendar state change webhook  
     if (payload.trigger === 'calendar.state_change') {
-      console.log('Calendar state changed:', payload.data.state);
-      if (payload.data.state === 'disconnected') {
-        console.error('Calendar disconnected:', payload.data.connection_failure_data);
-      }
+      await handleCalendarStateChange(payload);
     }
     
     res.status(200).send('Webhook processed successfully');
@@ -675,6 +443,47 @@ app.post('/webhook/attendee', async (req, res) => {
   }
 });
 
+// Handle calendar state change webhook
+async function handleCalendarStateChange(payload) {
+  const calendarId = payload.calendar_id;
+  const newState = payload.data.state;
+  const connectionFailureData = payload.data.connection_failure_data;
+  
+  console.log(`Calendar ${calendarId} state changed to: ${newState}`);
+  
+  try {
+    const db = readDatabase();
+    
+    // Find and update the calendar in our database
+    const calendarIndex = db.calendars.findIndex(c => c.attendee_id === calendarId);
+    
+    if (calendarIndex >= 0) {
+      db.calendars[calendarIndex].state = newState;
+      db.calendars[calendarIndex].connection_failure_data = connectionFailureData;
+      db.calendars[calendarIndex].updated_at = new Date().toISOString();
+      
+      // If disconnected, clear events for this calendar to avoid showing stale data
+      if (newState === 'disconnected') {
+        console.error('Calendar disconnected, clearing events:', connectionFailureData);
+        db.events = db.events.filter(e => e.calendar_id !== calendarId);
+        
+        // Clear sync state
+        if (db.calendar_sync_state[calendarId]) {
+          delete db.calendar_sync_state[calendarId];
+        }
+      }
+      
+      writeDatabase(db);
+      console.log(`Updated calendar ${calendarId} state to ${newState}`);
+    } else {
+      console.warn(`Calendar ${calendarId} not found in local database`);
+    }
+    
+  } catch (error) {
+    console.error('Failed to handle calendar state change:', error);
+  }
+}
+
 // Handle calendar events update webhook
 async function handleCalendarEventsUpdate(payload) {
   const calendarId = payload.calendar_id;
@@ -683,13 +492,16 @@ async function handleCalendarEventsUpdate(payload) {
     const db = readDatabase();
     const syncState = db.calendar_sync_state[calendarId] || {};
     
+    // Capture sync start time before making the API call
+    const syncStartTime = new Date().toISOString();
+    
     // Sync events from Attendee API
     const eventsResponse = await syncCalendarEvents(
       calendarId, 
       syncState.updated_after_for_next_sync
     );
     
-    if (eventsResponse.results && eventsResponse.results.length > 0) {
+    if (eventsResponse.results) {
       // Process and store events
       for (const event of eventsResponse.results) {
         const existingEventIndex = db.events.findIndex(e => e.attendee_id === event.id);
@@ -720,12 +532,9 @@ async function handleCalendarEventsUpdate(payload) {
         }
       }
       
-      // Update sync state with the latest timestamp
-      const latestEvent = eventsResponse.results
-        .sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at))[0];
-      
+      // Update sync state with the sync start time
       db.calendar_sync_state[calendarId] = {
-        updated_after_for_next_sync: latestEvent.updated_at,
+        updated_after_for_next_sync: syncStartTime,
         last_sync_at: new Date().toISOString()
       };
       
@@ -758,7 +567,15 @@ app.get('/api/events', (req, res) => {
     .filter(e => e.calendar_id === userCalendar.attendee_id && !e.is_deleted && e.meeting_url)
     .sort((a, b) => new Date(a.start_time) - new Date(b.start_time));
   
-  res.json({ events: userEvents });
+  // Check if calendar is connected
+  const calendarState = userCalendar.state || 'connected';
+  const connectionFailureData = userCalendar.connection_failure_data || null;
+  
+  res.json({ 
+    events: userEvents,
+    calendar_state: calendarState,
+    connection_failure_data: connectionFailureData
+  });
 });
 
 // API endpoint to add bot to an event
