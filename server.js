@@ -316,7 +316,10 @@ app.get('/auth/google/callback', async (req, res) => {
         user_email: req.session.user.email,
         provider: req.session.user.provider,
         deduplication_key: deduplicationKey,
-        created_at: new Date().toISOString()
+        state: 'connected',
+        connection_failure_data: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
       };
       
       if (existingCalendarIndex >= 0) {
@@ -436,7 +439,10 @@ app.get('/auth/microsoft/callback', async (req, res) => {
         user_email: req.session.user.email,
         provider: req.session.user.provider,
         deduplication_key: deduplicationKey,
-        created_at: new Date().toISOString()
+        state: 'connected',
+        connection_failure_data: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
       };
       
       if (existingCalendarIndex >= 0) {
@@ -559,6 +565,52 @@ app.get('/dashboard', (req, res) => {
                 color: #666; 
                 margin-top: 5px;
             }
+            .loading-screen { 
+                text-align: center; 
+                padding: 60px 20px; 
+                color: #666;
+            }
+            .loading-spinner {
+                border: 4px solid #f3f3f3;
+                border-top: 4px solid #007bff;
+                border-radius: 50%;
+                width: 40px;
+                height: 40px;
+                animation: spin 1s linear infinite;
+                margin: 20px auto;
+            }
+            @keyframes spin {
+                0% { transform: rotate(0deg); }
+                100% { transform: rotate(360deg); }
+            }
+            .loading-message {
+                margin: 20px 0;
+                font-size: 16px;
+            }
+            .loading-details {
+                font-size: 14px;
+                color: #888;
+                max-width: 400px;
+                margin: 0 auto;
+                line-height: 1.5;
+            }
+            .calendar-disconnected {
+                background: #f8d7da;
+                border: 1px solid #f5c6cb;
+                color: #721c24;
+                padding: 15px;
+                border-radius: 5px;
+                margin-bottom: 20px;
+            }
+            .reconnect-btn {
+                background: #dc3545;
+                color: white;
+                padding: 8px 16px;
+                text-decoration: none;
+                border-radius: 4px;
+                display: inline-block;
+                margin-top: 10px;
+            }
         </style>
     </head>
     <body>
@@ -582,16 +634,39 @@ app.get('/dashboard', (req, res) => {
         </div>
 
         <script>
+            let loadingStartTime = Date.now();
+            let isFirstLoad = true;
+            let loadingInterval;
+            
             async function loadEvents() {
                 try {
                     const response = await fetch('/api/events');
                     const data = await response.json();
                     
+                    // Check if calendar is disconnected
+                    if (data.calendar_state === 'disconnected') {
+                        showCalendarDisconnectedMessage(data.connection_failure_data);
+                        return;
+                    }
+                    
                     if (data.events.length === 0) {
+                        // If it's the first load and no events, show loading screen
+                        if (isFirstLoad) {
+                            showLoadingScreen();
+                            startLoadingPolling();
+                            isFirstLoad = false;
+                            return;
+                        }
+                        
+                        // After polling period or subsequent loads, show no events message
                         document.getElementById('events-container').innerHTML = 
                             '<div class="no-events">No calendar events with meeting URLs found. Only events with meeting links (Zoom, Teams, Meet, etc.) will appear here.</div>';
                         return;
                     }
+                    
+                    // Events found - clear any polling and show events
+                    clearLoadingPolling();
+                    isFirstLoad = false;
                     
                     const eventsHtml = data.events.map(event => {
                         const startDate = new Date(event.start_time);
@@ -681,11 +756,82 @@ app.get('/dashboard', (req, res) => {
                 }
             }
             
+            function showLoadingScreen() {
+                document.getElementById('events-container').innerHTML = \`
+                    <div class="loading-screen">
+                        <div class="loading-spinner"></div>
+                        <div class="loading-message">Syncing your calendar...</div>
+                        <div class="loading-details">
+                            Attendee is connecting to your calendar and syncing your events. 
+                            This usually takes a few seconds.
+                        </div>
+                    </div>
+                \`;
+            }
+            
+            function startLoadingPolling() {
+                loadingInterval = setInterval(async () => {
+                    // Check if 60 seconds have passed
+                    if (Date.now() - loadingStartTime > 60000) {
+                        clearLoadingPolling();
+                        document.getElementById('events-container').innerHTML = 
+                            '<div class="no-events">No calendar events with meeting URLs found. Only events with meeting links (Zoom, Teams, Meet, etc.) will appear here.</div>';
+                        return;
+                    }
+                    
+                    // Try to load events again
+                    try {
+                        const response = await fetch('/api/events');
+                        const data = await response.json();
+                        
+                        // Check if calendar got disconnected during loading
+                        if (data.calendar_state === 'disconnected') {
+                            clearLoadingPolling();
+                            showCalendarDisconnectedMessage(data.connection_failure_data);
+                            return;
+                        }
+                        
+                        if (data.events.length > 0) {
+                            clearLoadingPolling();
+                            loadEvents(); // Load and display the events
+                        }
+                    } catch (error) {
+                        console.error('Error polling for events:', error);
+                    }
+                }, 5000); // Poll every 5 seconds
+            }
+            
+            function clearLoadingPolling() {
+                if (loadingInterval) {
+                    clearInterval(loadingInterval);
+                    loadingInterval = null;
+                }
+            }
+            
+            function showCalendarDisconnectedMessage(connectionFailureData) {
+                const errorDetails = connectionFailureData && connectionFailureData.error 
+                    ? connectionFailureData.error 
+                    : 'Connection to your calendar provider failed';
+                    
+                document.getElementById('events-container').innerHTML = \`
+                    <div class="calendar-disconnected">
+                        <h3>⚠️ Calendar Disconnected</h3>
+                        <p>Your calendar connection has been lost and needs to be reconnected.</p>
+                        <p><strong>Error:</strong> \${errorDetails}</p>
+                        <a href="/logout" class="reconnect-btn">Reconnect Calendar</a>
+                    </div>
+                \`;
+            }
+            
             // Load events when page loads
             loadEvents();
             
-            // Refresh events every 30 seconds
-            setInterval(loadEvents, 30000);
+            // Refresh events every 30 seconds (but only if not in loading state)
+            setInterval(() => {
+                if (!loadingInterval && !isFirstLoad) {
+                    loadEvents();
+                }
+            }, 30000);
         </script>
     </body>
     </html>
@@ -713,10 +859,7 @@ app.post('/webhook/attendee', async (req, res) => {
     
     // Handle calendar state change webhook  
     if (payload.trigger === 'calendar.state_change') {
-      console.log('Calendar state changed:', payload.data.state);
-      if (payload.data.state === 'disconnected') {
-        console.error('Calendar disconnected:', payload.data.connection_failure_data);
-      }
+      await handleCalendarStateChange(payload);
     }
     
     res.status(200).send('Webhook processed successfully');
@@ -726,6 +869,47 @@ app.post('/webhook/attendee', async (req, res) => {
     res.status(500).send('Webhook processing failed');
   }
 });
+
+// Handle calendar state change webhook
+async function handleCalendarStateChange(payload) {
+  const calendarId = payload.calendar_id;
+  const newState = payload.data.state;
+  const connectionFailureData = payload.data.connection_failure_data;
+  
+  console.log(`Calendar ${calendarId} state changed to: ${newState}`);
+  
+  try {
+    const db = readDatabase();
+    
+    // Find and update the calendar in our database
+    const calendarIndex = db.calendars.findIndex(c => c.attendee_id === calendarId);
+    
+    if (calendarIndex >= 0) {
+      db.calendars[calendarIndex].state = newState;
+      db.calendars[calendarIndex].connection_failure_data = connectionFailureData;
+      db.calendars[calendarIndex].updated_at = new Date().toISOString();
+      
+      // If disconnected, clear events for this calendar to avoid showing stale data
+      if (newState === 'disconnected') {
+        console.error('Calendar disconnected, clearing events:', connectionFailureData);
+        db.events = db.events.filter(e => e.calendar_id !== calendarId);
+        
+        // Clear sync state
+        if (db.calendar_sync_state[calendarId]) {
+          delete db.calendar_sync_state[calendarId];
+        }
+      }
+      
+      writeDatabase(db);
+      console.log(`Updated calendar ${calendarId} state to ${newState}`);
+    } else {
+      console.warn(`Calendar ${calendarId} not found in local database`);
+    }
+    
+  } catch (error) {
+    console.error('Failed to handle calendar state change:', error);
+  }
+}
 
 // Handle calendar events update webhook
 async function handleCalendarEventsUpdate(payload) {
@@ -810,7 +994,15 @@ app.get('/api/events', (req, res) => {
     .filter(e => e.calendar_id === userCalendar.attendee_id && !e.is_deleted && e.meeting_url)
     .sort((a, b) => new Date(a.start_time) - new Date(b.start_time));
   
-  res.json({ events: userEvents });
+  // Check if calendar is connected
+  const calendarState = userCalendar.state || 'connected';
+  const connectionFailureData = userCalendar.connection_failure_data || null;
+  
+  res.json({ 
+    events: userEvents,
+    calendar_state: calendarState,
+    connection_failure_data: connectionFailureData
+  });
 });
 
 // API endpoint to add bot to an event
