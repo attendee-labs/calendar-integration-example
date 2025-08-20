@@ -159,6 +159,27 @@ async function syncCalendarEvents(attendeeCalendarId, updatedAfter = null) {
   return await makeAttendeeRequest(endpoint);
 }
 
+// Helper function to sort keys in an object
+function sortKeys(value) {
+  if (Array.isArray(value))           return value.map(sortKeys);
+  if (value && typeof value === "object" && !(value instanceof Date)) {
+    return Object.keys(value)
+      .sort()
+      .reduce((acc, k) => ({ ...acc, [k]: sortKeys(value[k]) }), {});
+  }
+  return value;
+}
+
+// Helper function to sign a payload with the webhook secret
+function signPayload(payload, secretB64) {
+  const canonical = JSON.stringify(sortKeys(payload));
+  const secretBuf = Buffer.from(secretB64, "base64");
+  return crypto
+    .createHmac("sha256", secretBuf)
+    .update(canonical, "utf8")
+    .digest("base64");
+}
+
 // Helper function to verify webhook signature
 function verifyWebhookSignature(payload, signature) {
   if (!ATTENDEE_CONFIG.webhookSecret) {
@@ -166,11 +187,8 @@ function verifyWebhookSignature(payload, signature) {
     return true;
   }
   
-  const payloadJson = JSON.stringify(payload, Object.keys(payload).sort());
-  const secretBuffer = Buffer.from(ATTENDEE_CONFIG.webhookSecret, 'base64');
-  const expectedSignature = crypto.createHmac('sha256', secretBuffer)
-    .update(payloadJson, 'utf8')
-    .digest('base64');
+  const payloadJson = sortKeys(payload);
+  const expectedSignature = signPayload(payloadJson, ATTENDEE_CONFIG.webhookSecret);
   
   return expectedSignature === signature;
 }
@@ -842,11 +860,11 @@ app.get('/dashboard', (req, res) => {
 app.post('/webhook/attendee', async (req, res) => {
   try {
     const payload = req.body;
-    const signature = req.headers['X-Webhook-Signature'];
+    const signature = req.headers['x-webhook-signature'];
     
     // Verify webhook signature
     if (!verifyWebhookSignature(payload, signature)) {
-      console.error('Invalid webhook signature');
+      console.error('Invalid webhook signature payload', payload);
       return res.status(400).send('Invalid signature');
     }
     
