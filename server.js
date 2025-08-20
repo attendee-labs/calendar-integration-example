@@ -919,6 +919,9 @@ async function handleCalendarEventsUpdate(payload) {
     const db = readDatabase();
     const syncState = db.calendar_sync_state[calendarId] || {};
     
+    // Capture sync start time before making the API call
+    const syncStartTime = new Date().toISOString();
+    
     // Sync events from Attendee API
     const eventsResponse = await syncCalendarEvents(
       calendarId, 
@@ -956,12 +959,9 @@ async function handleCalendarEventsUpdate(payload) {
         }
       }
       
-      // Update sync state with the latest timestamp
-      const latestEvent = eventsResponse.results
-        .sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at))[0];
-      
+      // Update sync state with the sync start time
       db.calendar_sync_state[calendarId] = {
-        updated_after_for_next_sync: latestEvent.updated_at,
+        updated_after_for_next_sync: syncStartTime,
         last_sync_at: new Date().toISOString()
       };
       
