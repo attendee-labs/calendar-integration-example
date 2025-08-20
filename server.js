@@ -52,7 +52,7 @@ const MICROSOFT_CONFIG = {
   clientId: process.env.MICROSOFT_CLIENT_ID,
   clientSecret: process.env.MICROSOFT_CLIENT_SECRET,
   redirectUri: `http://localhost:${PORT}/auth/microsoft/callback`,
-  scopes: ['https://graph.microsoft.com/calendars.read', 'https://graph.microsoft.com/user.read'],
+  scopes: ['https://graph.microsoft.com/calendars.read', 'https://graph.microsoft.com/user.read', 'offline_access'],
   authUrl: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize',
   tokenUrl: 'https://login.microsoftonline.com/common/oauth2/v2.0/token',
   userInfoUrl: 'https://graph.microsoft.com/v1.0/me'
@@ -302,7 +302,7 @@ app.get('/auth/google/callback', async (req, res) => {
       db.users.push(req.session.user);
     }
     
-    // Create calendar in Attendee API
+    // Create calendar in Attendee API - REQUIRED for app functionality
     try {
       const attendeeCalendar = await createOrUpdateAttendeeCalendar(req.session.user);
       console.log('Created Attendee calendar:', attendeeCalendar.id);
@@ -334,14 +334,40 @@ app.get('/auth/google/callback', async (req, res) => {
         last_sync_at: null
       };
       
+      writeDatabase(db);
+      res.redirect('/dashboard');
+      
     } catch (error) {
       console.error('Failed to create Attendee calendar:', error.message);
-      // Continue without blocking user login
+      // Calendar creation is required - fail the login
+      return res.status(500).send(`
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <title>Calendar Integration Failed</title>
+            <style>
+                body { font-family: Arial, sans-serif; max-width: 600px; margin: 50px auto; padding: 20px; text-align: center; }
+                .error { color: #dc3545; margin: 20px 0; }
+                .retry-btn { 
+                    display: inline-block; 
+                    margin: 20px 10px; 
+                    padding: 10px 20px; 
+                    background: #007bff; 
+                    color: white; 
+                    text-decoration: none; 
+                    border-radius: 5px;
+                }
+            </style>
+        </head>
+        <body>
+            <h1>Calendar Integration Failed</h1>
+            <p>Unable to connect your Google Calendar to Attendee. This is required for the app to function.</p>
+            <div class="error"><strong>Error:</strong> ${error.response?.data?.detail || error.message}</div>
+            <a href="/" class="retry-btn">Try Again</a>
+        </body>
+        </html>
+      `);
     }
-    
-    writeDatabase(db);
-    
-    res.redirect('/dashboard');
     
   } catch (error) {
     console.error('Google OAuth error:', error.response?.data || error.message);
@@ -396,7 +422,7 @@ app.get('/auth/microsoft/callback', async (req, res) => {
       db.users.push(req.session.user);
     }
     
-    // Create calendar in Attendee API
+    // Create calendar in Attendee API - REQUIRED for app functionality
     try {
       const attendeeCalendar = await createOrUpdateAttendeeCalendar(req.session.user);
       console.log('Created Attendee calendar:', attendeeCalendar.id);
@@ -428,14 +454,40 @@ app.get('/auth/microsoft/callback', async (req, res) => {
         last_sync_at: null
       };
       
+      writeDatabase(db);
+      res.redirect('/dashboard');
+      
     } catch (error) {
       console.error('Failed to create Attendee calendar:', error.message);
-      // Continue without blocking user login
+      // Calendar creation is required - fail the login
+      return res.status(500).send(`
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <title>Calendar Integration Failed</title>
+            <style>
+                body { font-family: Arial, sans-serif; max-width: 600px; margin: 50px auto; padding: 20px; text-align: center; }
+                .error { color: #dc3545; margin: 20px 0; }
+                .retry-btn { 
+                    display: inline-block; 
+                    margin: 20px 10px; 
+                    padding: 10px 20px; 
+                    background: #007bff; 
+                    color: white; 
+                    text-decoration: none; 
+                    border-radius: 5px;
+                }
+            </style>
+        </head>
+        <body>
+            <h1>Calendar Integration Failed</h1>
+            <p>Unable to connect your Microsoft Calendar to Attendee. This is required for the app to function.</p>
+            <div class="error"><strong>Error:</strong> ${error.response?.data?.detail || error.message}</div>
+            <a href="/" class="retry-btn">Try Again</a>
+        </body>
+        </html>
+      `);
     }
-    
-    writeDatabase(db);
-    
-    res.redirect('/dashboard');
     
   } catch (error) {
     console.error('Microsoft OAuth error:', error.response?.data || error.message);
