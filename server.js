@@ -79,6 +79,8 @@ async function makeAttendeeRequest(endpoint, method = 'GET', data = null) {
   if (data) {
     config.data = data;
   }
+
+  console.log('Attendee API Request:', {method: config.method, url: config.url, data: config.data});
   
   try {
     const response = await axios(config);
@@ -193,6 +195,100 @@ function verifyWebhookSignature(payload, signature) {
   return expectedSignature === signature;
 }
 
+// Helper function to complete OAuth login (shared by Google and Microsoft)
+async function completeOAuthLogin(req, res, userInfo, provider, accessToken, refreshToken) {
+  // Store user info in session
+  req.session.user = {
+    email: userInfo.email || userInfo.mail || userInfo.userPrincipalName,
+    provider: provider,
+    accessToken: accessToken,
+    refreshToken: refreshToken
+  };
+  
+  // Store in database
+  const db = readDatabase();
+  const existingUserIndex = db.users.findIndex(u => u.email === req.session.user.email);
+  
+  if (existingUserIndex >= 0) {
+    db.users[existingUserIndex] = req.session.user;
+  } else {
+    db.users.push(req.session.user);
+  }
+  
+  // Create calendar in Attendee API - REQUIRED for app functionality
+  try {
+    const attendeeCalendar = await createOrUpdateAttendeeCalendar(req.session.user);
+    console.log('Created Attendee calendar:', attendeeCalendar.id);
+    
+    // Store calendar info
+    const deduplicationKey = `${req.session.user.email}-${req.session.user.provider}`;
+    const existingCalendarIndex = db.calendars.findIndex(c => c.deduplication_key === deduplicationKey);
+    
+    const calendarData = {
+      attendee_id: attendeeCalendar.id,
+      user_email: req.session.user.email,
+      provider: req.session.user.provider,
+      deduplication_key: deduplicationKey,
+      state: 'connected',
+      connection_failure_data: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    };
+    
+    if (existingCalendarIndex >= 0) {
+      db.calendars[existingCalendarIndex] = calendarData;
+    } else {
+      db.calendars.push(calendarData);
+    }
+    
+    // Initialize sync state
+    if (!db.calendar_sync_state) {
+      db.calendar_sync_state = {};
+    }
+    if (!db.calendar_sync_state[attendeeCalendar.id]) {
+      db.calendar_sync_state[attendeeCalendar.id] = {
+        updated_after_for_next_sync: null,
+        last_sync_at: null
+      };
+    }
+    
+    writeDatabase(db);
+    res.redirect('/dashboard');
+    
+  } catch (error) {
+    console.error('Failed to create Attendee calendar:', error.message);
+    // Calendar creation is required - fail the login
+    const providerName = provider === 'google' ? 'Google' : 'Microsoft';
+    return res.status(500).send(`
+      <!DOCTYPE html>
+      <html>
+      <head>
+          <title>Calendar Integration Failed</title>
+          <style>
+              body { font-family: Arial, sans-serif; max-width: 600px; margin: 50px auto; padding: 20px; text-align: center; }
+              .error { color: #dc3545; margin: 20px 0; }
+              .retry-btn { 
+                  display: inline-block; 
+                  margin: 20px 10px; 
+                  padding: 10px 20px; 
+                  background: #007bff; 
+                  color: white; 
+                  text-decoration: none; 
+                  border-radius: 5px;
+              }
+          </style>
+      </head>
+      <body>
+          <h1>Calendar Integration Failed</h1>
+          <p>Unable to connect your ${providerName} Calendar to Attendee. This is required for the app to function.</p>
+          <div class="error"><strong>Error:</strong> ${error.response?.data?.detail || error.message}</div>
+          <a href="/" class="retry-btn">Try Again</a>
+      </body>
+      </html>
+    `);
+  }
+}
+
 // Routes
 app.get('/', (req, res) => {
   if (req.session.user) {
@@ -302,93 +398,8 @@ app.get('/auth/google/callback', async (req, res) => {
     
     const userInfo = userResponse.data;
     
-    // Store user info in session
-    req.session.user = {
-      email: userInfo.email,
-      provider: 'google',
-      accessToken: access_token,
-      refreshToken: refresh_token
-    };
-    
-    // Store in database
-    const db = readDatabase();
-    const existingUserIndex = db.users.findIndex(u => u.email === userInfo.email);
-    
-    if (existingUserIndex >= 0) {
-      db.users[existingUserIndex] = req.session.user;
-    } else {
-      db.users.push(req.session.user);
-    }
-    
-    // Create calendar in Attendee API - REQUIRED for app functionality
-    try {
-      const attendeeCalendar = await createOrUpdateAttendeeCalendar(req.session.user);
-      console.log('Created Attendee calendar:', attendeeCalendar.id);
-      
-      // Store calendar info
-      const deduplicationKey = `${req.session.user.email}-${req.session.user.provider}`;
-      const existingCalendarIndex = db.calendars.findIndex(c => c.deduplication_key === deduplicationKey);
-      
-      const calendarData = {
-        attendee_id: attendeeCalendar.id,
-        user_email: req.session.user.email,
-        provider: req.session.user.provider,
-        deduplication_key: deduplicationKey,
-        state: 'connected',
-        connection_failure_data: null,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString()
-      };
-      
-      if (existingCalendarIndex >= 0) {
-        db.calendars[existingCalendarIndex] = calendarData;
-      } else {
-        db.calendars.push(calendarData);
-      }
-      
-      // Initialize sync state
-      if (!db.calendar_sync_state) {
-        db.calendar_sync_state = {};
-      }
-      db.calendar_sync_state[attendeeCalendar.id] = {
-        updated_after_for_next_sync: null,
-        last_sync_at: null
-      };
-      
-      writeDatabase(db);
-      res.redirect('/dashboard');
-      
-    } catch (error) {
-      console.error('Failed to create Attendee calendar:', error.message);
-      // Calendar creation is required - fail the login
-      return res.status(500).send(`
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <title>Calendar Integration Failed</title>
-            <style>
-                body { font-family: Arial, sans-serif; max-width: 600px; margin: 50px auto; padding: 20px; text-align: center; }
-                .error { color: #dc3545; margin: 20px 0; }
-                .retry-btn { 
-                    display: inline-block; 
-                    margin: 20px 10px; 
-                    padding: 10px 20px; 
-                    background: #007bff; 
-                    color: white; 
-                    text-decoration: none; 
-                    border-radius: 5px;
-                }
-            </style>
-        </head>
-        <body>
-            <h1>Calendar Integration Failed</h1>
-            <p>Unable to connect your Google Calendar to Attendee. This is required for the app to function.</p>
-            <div class="error"><strong>Error:</strong> ${error.response?.data?.detail || error.message}</div>
-            <a href="/" class="retry-btn">Try Again</a>
-        </body>
-        </html>
-      `);
-    }
+    // Complete OAuth login using shared function
+    await completeOAuthLogin(req, res, userInfo, 'google', access_token, refresh_token);
     
   } catch (error) {
     console.error('Google OAuth error:', error.response?.data || error.message);
@@ -425,93 +436,8 @@ app.get('/auth/microsoft/callback', async (req, res) => {
     
     const userInfo = userResponse.data;
     
-    // Store user info in session
-    req.session.user = {
-      email: userInfo.mail || userInfo.userPrincipalName,
-      provider: 'microsoft',
-      accessToken: access_token,
-      refreshToken: refresh_token
-    };
-    
-    // Store in database
-    const db = readDatabase();
-    const existingUserIndex = db.users.findIndex(u => u.email === req.session.user.email);
-    
-    if (existingUserIndex >= 0) {
-      db.users[existingUserIndex] = req.session.user;
-    } else {
-      db.users.push(req.session.user);
-    }
-    
-    // Create calendar in Attendee API - REQUIRED for app functionality
-    try {
-      const attendeeCalendar = await createOrUpdateAttendeeCalendar(req.session.user);
-      console.log('Created Attendee calendar:', attendeeCalendar.id);
-      
-      // Store calendar info
-      const deduplicationKey = `${req.session.user.email}-${req.session.user.provider}`;
-      const existingCalendarIndex = db.calendars.findIndex(c => c.deduplication_key === deduplicationKey);
-      
-      const calendarData = {
-        attendee_id: attendeeCalendar.id,
-        user_email: req.session.user.email,
-        provider: req.session.user.provider,
-        deduplication_key: deduplicationKey,
-        state: 'connected',
-        connection_failure_data: null,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString()
-      };
-      
-      if (existingCalendarIndex >= 0) {
-        db.calendars[existingCalendarIndex] = calendarData;
-      } else {
-        db.calendars.push(calendarData);
-      }
-      
-      // Initialize sync state
-      if (!db.calendar_sync_state) {
-        db.calendar_sync_state = {};
-      }
-      db.calendar_sync_state[attendeeCalendar.id] = {
-        updated_after_for_next_sync: null,
-        last_sync_at: null
-      };
-      
-      writeDatabase(db);
-      res.redirect('/dashboard');
-      
-    } catch (error) {
-      console.error('Failed to create Attendee calendar:', error.message);
-      // Calendar creation is required - fail the login
-      return res.status(500).send(`
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <title>Calendar Integration Failed</title>
-            <style>
-                body { font-family: Arial, sans-serif; max-width: 600px; margin: 50px auto; padding: 20px; text-align: center; }
-                .error { color: #dc3545; margin: 20px 0; }
-                .retry-btn { 
-                    display: inline-block; 
-                    margin: 20px 10px; 
-                    padding: 10px 20px; 
-                    background: #007bff; 
-                    color: white; 
-                    text-decoration: none; 
-                    border-radius: 5px;
-                }
-            </style>
-        </head>
-        <body>
-            <h1>Calendar Integration Failed</h1>
-            <p>Unable to connect your Microsoft Calendar to Attendee. This is required for the app to function.</p>
-            <div class="error"><strong>Error:</strong> ${error.response?.data?.detail || error.message}</div>
-            <a href="/" class="retry-btn">Try Again</a>
-        </body>
-        </html>
-      `);
-    }
+    // Complete OAuth login using shared function
+    await completeOAuthLogin(req, res, userInfo, 'microsoft', access_token, refresh_token);
     
   } catch (error) {
     console.error('Microsoft OAuth error:', error.response?.data || error.message);
@@ -780,7 +706,7 @@ app.get('/dashboard', (req, res) => {
                         <div class="loading-spinner"></div>
                         <div class="loading-message">Syncing your calendar...</div>
                         <div class="loading-details">
-                            Attendee is connecting to your calendar and syncing your events. 
+                            Connecting to your calendar and syncing your events. 
                             This usually takes a few seconds.
                         </div>
                     </div>
@@ -946,7 +872,7 @@ async function handleCalendarEventsUpdate(payload) {
       syncState.updated_after_for_next_sync
     );
     
-    if (eventsResponse.results && eventsResponse.results.length > 0) {
+    if (eventsResponse.results) {
       // Process and store events
       for (const event of eventsResponse.results) {
         const existingEventIndex = db.events.findIndex(e => e.attendee_id === event.id);
